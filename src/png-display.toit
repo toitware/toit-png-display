@@ -49,9 +49,7 @@ abstract class PngDriver_ extends AbstractDriver:
   abstract width-to-byte-width w/int -> int
 
   // Used while writing:
-  compressor_ /RunLengthZlibEncoder? := null
-  done_ /Latch? := null
-  compressed_ /Buffer? := null
+  pixels_ /PixelWriter_? := null
   writeable_ := null
   y_ /int := 0
 
@@ -252,19 +250,9 @@ abstract class PngDriver_ extends AbstractDriver:
           0xff, 0xc0, 0,            // 6 is orange
         ]
 
-    compressor_ = RunLengthZlibEncoder
-    done_ = Latch
-    compressed_ = Buffer
+    pixels_ = PixelWriter_ writeable --reproducible=reproducible
     writeable_ = writeable
     y_ = 0
-
-    task::
-      while data := compressor_.in.read:
-        compressed_.write data
-        if (not reproducible) and compressed_.size > 1900:
-          write-chunk writeable_ "IDAT" compressed_.bytes  // Flush compressed pixel data.
-          compressed_ = Buffer
-      done_.set null
 
   write-buffer_ height/int buffer/ByteArray -> none:
     zero-byte := #[0]
@@ -272,7 +260,7 @@ abstract class PngDriver_ extends AbstractDriver:
     several-color := flags & FLAG-SEVERAL-COLOR != 0
     height.repeat: | y |
       if y_ >= this.height: return
-      compressor_.out.write zero-byte  // Adaptive scheme.
+      pixels_.write zero-byte  // Adaptive scheme.
       line-size := width-to-byte-width width
       index := y * line-size
       line := buffer[index..index + line-size]
@@ -280,24 +268,65 @@ abstract class PngDriver_ extends AbstractDriver:
         line = ByteArray line.size: line[it] ^ 0xff
       else if several-color:
         line = ByteArray line.size: min 6 line[it]
-      compressor_.out.write line
+      pixels_.write line
       y_++
 
   write-footer_:
-    compressor_.out.close
-
-    // Wait for the reader task to finish.
-    done_.get
-
-    if compressed_.size != 0:
-      write-chunk writeable_ "IDAT" compressed_.bytes  // Compressed pixel data.
-
-    compressed_ = null
-    compressor_ = null
-    done_ = null
+    pixels_.finish
+    pixels_ = null
     y_ = 0
 
     write-chunk writeable_ "IEND" #[]  // End chunk.
+
+  /** Stops writing the image after an error. */
+  abort_ -> none:
+    if pixels_: pixels_.abort
+    pixels_ = null
+
+/**
+Compresses the pixels and writes them to a stream.
+
+The compressed data is written in a separate task. If the stream fails, the
+  remaining pixels are discarded, and $finish throws.
+*/
+class PixelWriter_:
+  stream_ ::= ?
+  compressor_ /RunLengthZlibEncoder ::= RunLengthZlibEncoder
+  done_ /Latch ::= Latch
+  compressed_ /Buffer := Buffer
+  error_ := null
+
+  constructor .stream_ --reproducible/bool:
+    task::
+      try:
+        while data := compressor_.in.read:
+          if error_: continue  // Only empty the compressor.
+          compressed_.write data
+          if (not reproducible) and compressed_.size > 1900:
+            error := catch: flush_
+            if error: error_ = error
+      finally:
+        critical-do: done_.set null
+
+  flush_ -> none:
+    PngDriver_.write-chunk stream_ "IDAT" compressed_.bytes
+    compressed_ = Buffer
+
+  write data/ByteArray -> none:
+    if error_: return
+    compressor_.out.write data
+
+  /** Waits until all pixels are written. */
+  finish -> none:
+    compressor_.out.close
+    done_.get
+    if error_: throw error_
+    if compressed_.size != 0: flush_
+
+  /** Stops the task without waiting for it. */
+  abort -> none:
+    if not error_: error_ = "ABORTED"
+    critical-do: compressor_.out.close
 
 byte-swap_ ba/ByteArray -> ByteArray:
   result := ba.copy
@@ -317,7 +346,10 @@ If $reproducible is false the PNG is written incrementally, which
   makes it harder to compare output files.
 */
 write-to writeable --reproducible/bool=false driver/PngDriver_ display/PixelDisplay:
-  driver.write-header_ writeable --reproducible=reproducible
-  display.draw
-  driver.write-footer_
+  try:
+    driver.write-header_ writeable --reproducible=reproducible
+    display.draw
+    driver.write-footer_
+  finally: | is-exception _ |
+    if is-exception: driver.abort_
   writeable.close
